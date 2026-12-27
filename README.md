@@ -30,9 +30,10 @@ Presets und einem **Musik-Modus**, der automatisch deinen aktuellen Song aus Spo
 Läuft leise im Tray und startet auf Wunsch mit Windows.
 
 ### Download & Start
-1. Unter **[Releases](../../releases/latest)** die `Presence.exe` herunterladen – mehr braucht man nicht.
-2. An einen festen Ort legen (z.B. `C:\Tools\Presence\`) und starten.
-   SmartScreen-Warnung? → *Weitere Informationen* → *Trotzdem ausführen*.
+1. Unter **[Releases](../../releases/latest)** den Installer **`Presence-x.y.z-x64.msi`** herunterladen und starten.
+   Keine Admin-Rechte nötig – Startmenü- und Desktop-Verknüpfung werden angelegt, Deinstallation über *Apps & Features*.
+   (Portable ohne Installation: einfach `Presence.exe` laden.)
+2. SmartScreen-Warnung? → *Weitere Informationen* → *Trotzdem ausführen*.
 3. [Discord Developer Portal](https://discord.com/developers/applications) → **New Application**.
    Der Name der Application steht fett im Status.
 4. **Application ID** kopieren, in Presence einfügen, Felder ausfüllen → **▶ Status setzen**.
@@ -59,9 +60,10 @@ presets and a **music mode** that automatically shows the song playing in Spotif
 Runs quietly in the tray and can start with Windows.
 
 ### Download & run
-1. Download `Presence.exe` from **[Releases](../../releases/latest)** – that's all you need.
-2. Put it somewhere permanent (e.g. `C:\Tools\Presence\`) and run it.
-   SmartScreen warning? → *More info* → *Run anyway*.
+1. Download the installer **`Presence-x.y.z-x64.msi`** from **[Releases](../../releases/latest)** and run it.
+   No admin rights needed – creates Start menu + desktop shortcuts, uninstall via *Apps & Features*.
+   (Portable without installing: just grab `Presence.exe`.)
+2. SmartScreen warning? → *More info* → *Run anyway*.
 3. [Discord Developer Portal](https://discord.com/developers/applications) → **New Application**.
    The application name is the bold title in your status.
 4. Copy the **Application ID**, paste it into Presence, fill in the fields → **▶ Set status**.
@@ -87,12 +89,14 @@ Runs quietly in the tray and can start with Windows.
 ```
 cargo build --release
 ```
-→ `target\release\presence.exe` (standalone, no DLLs). Custom icon: replace `assets/icon.png` and rebuild.
+→ `target\release\presence.exe` (standalone, no DLLs). Custom icon: replace `assets/icon.png` (+ `assets/icon.ico` for the installer) and rebuild.
+
+**MSI installer locally:** `powershell -ExecutionPolicy Bypass -File .\build-msi.ps1` → `dist\Presence-x.y.z-x64.msi`
 
 **Release:** push a tag – GitHub Actions builds the exe and attaches it to a release:
 ```
-git tag v1.2.0
-git push origin v1.2.0
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
 ---

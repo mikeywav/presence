@@ -1,2 +1,5 @@
 /target
+/dist
+/personal
 *.pdb
+*.wixpdb

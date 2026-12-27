@@ -1,5 +1,5 @@
-# Baut bei jedem Tag (z.B. v1.0.0) automatisch Presence.exe und hängt sie an ein GitHub-Release.
-# Neues Release:  git tag v1.0.0  &&  git push origin v1.0.0
+# Builds Presence.exe + MSI installer on every tag (e.g. v1.3.0) and attaches them to a GitHub release.
+# New release:  git tag v1.3.0  &&  git push origin v1.3.0
 name: Release
 
 on:
@@ -21,24 +21,34 @@ jobs:
       - name: Build
         run: cargo build --release
 
-      - name: Pack
+      - name: Install WiX
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+
+      - name: Pack exe + MSI
         shell: pwsh
         run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/presence.exe dist/Presence.exe
-          Compress-Archive -Path dist/Presence.exe -DestinationPath dist/Presence-windows-x64.zip -Force
+          Copy-Item target/release/presence.exe dist/Presence.exe -Force
+          wix build installer/presence.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=$v -d ExePath=dist/Presence.exe -o "dist/Presence-$v-x64.msi"
+          Compress-Archive -Path dist/Presence.exe -DestinationPath dist/Presence-portable-x64.zip -Force
 
-      - name: Upload (Actions-Artefakt)
+      - name: Upload (Actions artifact)
         uses: actions/upload-artifact@v4
         with:
           name: Presence-windows-x64
-          path: dist/Presence.exe
+          path: |
+            dist/*.msi
+            dist/Presence.exe
 
       - name: GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/*.msi
             dist/Presence.exe
-            dist/Presence-windows-x64.zip
+            dist/Presence-portable-x64.zip
           generate_release_notes: true
