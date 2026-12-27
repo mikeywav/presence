@@ -1,0 +1,4 @@
+# C-Runtime statisch einbinden -> Presence.exe läuft auf jedem Windows-PC ohne
+# "VCRUNTIME140.dll fehlt"-Fehler (kein Visual C++ Redistributable nötig)
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
