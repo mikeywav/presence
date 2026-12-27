@@ -12,6 +12,13 @@ made by <b>mikey.wav</b> · Discord <code>@mikey.wav</code> · <a href="https://
   <img src="https://img.shields.io/github/license/mikeywav/presence?style=for-the-badge" alt="License">
 </p>
 
+## 📸 Screenshots
+
+| Custom Game Status | 🎵 Music mode | 🎵 Music mode + album cover |
+|:---:|:---:|:---:|
+| <img src="assets/screenshots/game-status.png" width="280"> | <img src="assets/screenshots/music-mode.png" width="280"> | <img src="assets/screenshots/music-cover.png" width="280"> |
+| `777:26:03` elapsed | your own image | cover found automatically |
+
 [🇩🇪 Deutsch](#-deutsch) · [🇺🇸 English](#-english)
 
 ---
