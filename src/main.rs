@@ -32,6 +32,10 @@ const MAX_IMAGE: usize = 256;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 /// Im Musik-Modus: wie oft der aktuelle Song abgefragt wird
 const MUSIC_POLL: Duration = Duration::from_secs(4);
+/// Verbindung zu Discord regelmäßig frisch aufbauen (falls Discord den Status still verliert)
+const RECONNECT_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Meldet sich der Hintergrund-Thread so lange nicht, wird er ersetzt
+const WATCHDOG_LIMIT: Duration = Duration::from_secs(60);
 
 // ───────────────────────────── Sprache ─────────────────────────────
 
@@ -360,6 +364,8 @@ struct Shared {
     connected: bool,
     /// Was gerade im Musik-Modus an Discord geschickt wurde (für die Live-Vorschau)
     music: Option<MusicSnap>,
+    /// Lebenszeichen des Hintergrund-Threads (für den Wächter)
+    beat: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -420,7 +426,11 @@ fn build_activity(p: &Preset, started: i64) -> activity::Activity<'_> {
     let mut assets = activity::Assets::new();
     let mut has_assets = false;
     if !p.large_image.trim().is_empty() {
-        assets = assets.large_image(clip(&p.large_image, MAX_IMAGE)).large_text(hover_text(p));
+        assets = assets.large_image(clip(&p.large_image, MAX_IMAGE));
+        let h = hover_text(p);
+        if !h.is_empty() {
+            assets = assets.large_text(h);
+        }
         has_assets = true;
     }
     if !p.small_image.trim().is_empty() {
@@ -463,7 +473,10 @@ fn build_music_activity<'a>(p: &'a Preset, v: &'a MusicView) -> activity::Activi
     let mut assets = activity::Assets::new();
     let mut has_assets = false;
     if let Some(img) = &v.image {
-        assets = assets.large_image(clip(img, MAX_IMAGE)).large_text(&v.hover);
+        assets = assets.large_image(clip(img, MAX_IMAGE));
+        if !v.hover.is_empty() {
+            assets = assets.large_text(&v.hover);
+        }
         has_assets = true;
     }
     if !p.small_image.trim().is_empty() {
@@ -481,6 +494,104 @@ fn build_music_activity<'a>(p: &'a Preset, v: &'a MusicView) -> activity::Activi
         act = act.timestamps(activity::Timestamps::new().start(v.start).end(v.end));
     }
     add_buttons(act, p)
+}
+
+/// Beendet Presence garantiert: Der Hintergrund-Thread bekommt kurz Zeit, den Status
+/// sauber zu entfernen – hängt er, wird trotzdem beendet. (Discord entfernt den
+/// Status sowieso, sobald die Verbindung zu ist.)
+fn quit_app(tx: &Sender<Cmd>) {
+    let _ = tx.send(Cmd::Quit);
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(700));
+        std::process::exit(0);
+    });
+}
+
+/// Mit Discord verbinden, aber höchstens `secs` warten. Antwortet Discord nicht
+/// (z.B. hängt beim Start), blockiert sonst der ganze Hintergrund-Thread.
+fn connect_with_timeout(id: &str, secs: u64) -> Result<DiscordIpcClient, String> {
+    let (tx, rx) = mpsc::channel();
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        let res = DiscordIpcClient::new(&id)
+            .and_then(|mut c| {
+                c.connect()?;
+                Ok(c)
+            })
+            .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(r) => r,
+        Err(_) => Err("Discord antwortet nicht / not responding".into()),
+    }
+}
+
+/// Aktuellen Song abfragen, höchstens 3 Sekunden (manche Player hängen sonst)
+fn now_playing_timeout() -> Option<Track> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+            );
+        }
+        let _ = tx.send(now_playing());
+    });
+    rx.recv_timeout(Duration::from_secs(3)).ok().flatten()
+}
+
+/// Wächter: leitet Befehle an den Hintergrund-Thread weiter. Hängt der Thread
+/// (meldet sich 60s nicht), startet er einen neuen und setzt den letzten Status
+/// automatisch wieder – ganz ohne Neustart der App.
+fn supervisor(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
+    let spawn = |shared: &Arc<Mutex<Shared>>, ctx: &egui::Context| -> Sender<Cmd> {
+        let (tx, wrx) = mpsc::channel();
+        if let Ok(mut s) = shared.lock() {
+            s.beat = Some(Instant::now());
+        }
+        let (sh, c) = (shared.clone(), ctx.clone());
+        std::thread::spawn(move || worker(wrx, sh, c));
+        tx
+    };
+    let mut wtx = spawn(&shared, &ctx);
+    let mut last_apply: Option<(String, Preset, i64)> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(cmd) => {
+                match &cmd {
+                    Cmd::Apply { id, preset, started } => {
+                        last_apply = Some((id.clone(), preset.clone(), *started))
+                    }
+                    Cmd::Clear => last_apply = None,
+                    Cmd::Quit => {}
+                }
+                let _ = wtx.send(cmd);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = wtx.send(Cmd::Quit);
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let stale = shared
+            .lock()
+            .ok()
+            .and_then(|s| s.beat)
+            .is_some_and(|b| b.elapsed() > WATCHDOG_LIMIT);
+        if stale {
+            // Hängenden Thread aufgeben, neuer übernimmt mit dem letzten Status
+            wtx = spawn(&shared, &ctx);
+            if let Some((id, preset, started)) = &last_apply {
+                let _ = wtx.send(Cmd::Apply {
+                    id: id.clone(),
+                    preset: preset.clone(),
+                    started: *started,
+                });
+            }
+        }
+    }
 }
 
 /// Hält die Verbindung zu Discord, erneuert den Status regelmäßig, verbindet
@@ -507,7 +618,12 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
         ctx.request_repaint();
     };
 
+    let mut connected_at = Instant::now();
+
     loop {
+        if let Ok(mut s) = shared.lock() {
+            s.beat = Some(Instant::now());
+        }
         let interval = match &desired {
             Some((_, p, _)) if p.music_mode && client.is_some() => MUSIC_POLL,
             _ => HEARTBEAT,
@@ -529,12 +645,19 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
                 set(Status::Removed, client.is_some());
                 continue;
             }
-            Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => {
+            Ok(Cmd::Quit) => {
                 if let Some((_, mut c)) = client.take() {
                     let _ = c.clear_activity();
                     let _ = c.close();
                 }
                 std::process::exit(0);
+            }
+            // Vom Wächter ersetzt -> diesen (alten) Thread still beenden
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some((_, mut c)) = client.take() {
+                    let _ = c.close();
+                }
+                return;
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -548,23 +671,28 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
             }
         }
 
+        // Alle 10 Minuten frisch verbinden und den Status neu setzen
+        if client.is_some() && connected_at.elapsed() > RECONNECT_EVERY {
+            if let Some((_, mut c)) = client.take() {
+                let _ = c.close();
+            }
+        }
+
         if client.is_none() {
-            match DiscordIpcClient::new(&id).and_then(|mut c| {
-                c.connect()?;
-                Ok(c)
-            }) {
+            match connect_with_timeout(&id, 6) {
                 Ok(c) => {
                     client = Some((id.clone(), c));
+                    connected_at = Instant::now();
                     last_key.clear();
                 }
                 Err(e) => {
-                    set(Status::Waiting(e.to_string()), false);
+                    set(Status::Waiting(e), false);
                     continue;
                 }
             }
         }
 
-        let track = if preset.music_mode { now_playing() } else { None };
+        let track = if preset.music_mode { now_playing_timeout() } else { None };
         let view = track.as_ref().map(|t| MusicView::new(&preset, t, &mut covers));
         let key = view.as_ref().map(|v| v.key()).unwrap_or_else(|| "base".into());
 
@@ -804,7 +932,7 @@ fn create_tray(ctx: egui::Context, tx: Sender<Cmd>, l: Lang) -> Option<TrayIcon>
         } else if e.id == clear_id {
             let _ = tx.send(Cmd::Clear);
         } else if e.id == quit_id {
-            let _ = tx.send(Cmd::Quit);
+            quit_app(&tx);
         }
     }));
 
@@ -1189,7 +1317,7 @@ impl App {
         {
             let shared = shared.clone();
             let ctx = ctx.clone();
-            std::thread::spawn(move || worker(rx, shared, ctx));
+            std::thread::spawn(move || supervisor(rx, shared, ctx));
         }
 
         let tray = create_tray(ctx.clone(), tx.clone(), cfg.lang);
@@ -1894,8 +2022,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save();
-        let _ = self.tx.send(Cmd::Quit);
-        std::thread::sleep(Duration::from_millis(200));
+        quit_app(&self.tx);
     }
 }
 

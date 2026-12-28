@@ -15,7 +15,7 @@
 
     <SummaryInformation Description="Presence - Custom Discord Game Status by mikey.wav" />
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Presence is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Presence is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- Eintrag unter "Apps & Features" -->
