@@ -22,6 +22,22 @@ const DISCORD_HANDLE: &str = "@mikey.wav";
 const GITHUB_URL: &str = "https://github.com/mikeywav/";
 /// Fester Hover-Text auf dem großen Bild – nicht in der App änderbar
 const CREDIT_HOVER: &str = "made by mikey.wav · github.com/mikeywav";
+/// Ohne eigenes Bild: Icon der Discord-Application (sieht aus wie Discords Standardbild,
+/// ist aber hoverbar -> Credits). Hat die App kein Icon: Presence-Logo.
+const CREDIT_IMAGE: &str = "https://raw.githubusercontent.com/mikeywav/presence/main/assets/icon.png";
+
+/// Holt das Icon der Application öffentlich von Discord (ohne Login)
+fn fetch_app_icon(id: &str) -> Option<String> {
+    let body = ureq::get(&format!("https://discord.com/api/v10/applications/{id}/rpc"))
+        .timeout(Duration::from_secs(5))
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let hash = v["icon"].as_str()?;
+    Some(format!("https://cdn.discordapp.com/app-icons/{id}/{hash}.png?size=512"))
+}
 
 /// Discord-Limits pro Feld – zu lange Texte lassen Discord den ganzen Status verwerfen
 const MAX_TEXT: usize = 128;
@@ -89,6 +105,8 @@ struct Preset {
     music_as_playing: bool,
     /// Songfortschritt ausblenden
     music_no_progress: bool,
+    /// Nur diesen Player für den Musik-Modus nutzen (leer = alle)
+    music_player: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -164,7 +182,8 @@ fn clean_app(id: &str) -> String {
 /// (das gleiche, was Windows beim Lautstärke-Overlay anzeigt). Funktioniert mit
 /// Spotify, Mintify und jedem Player, der sich bei Windows als Mediaplayer meldet.
 #[cfg(windows)]
-fn now_playing() -> Option<Track> {
+fn now_playing(filter: &str) -> Option<Track> {
+    let filter = filter.trim().to_lowercase();
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager as Mgr,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as St,
@@ -190,6 +209,14 @@ fn now_playing() -> Option<Track> {
         if !playing {
             continue;
         }
+        // Nur der ausgewählte Player (z.B. "spotify") zählt
+        let app = s
+            .SourceAppUserModelId()
+            .map(|h| clean_app(&h.to_string()))
+            .unwrap_or_default();
+        if !filter.is_empty() && !app.to_lowercase().contains(&filter) {
+            continue;
+        }
         let Ok(props) = s.TryGetMediaPropertiesAsync().and_then(|op| op.get()) else { continue };
         let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
         if title.trim().is_empty() {
@@ -197,10 +224,6 @@ fn now_playing() -> Option<Track> {
         }
         let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
         let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
-        let app = s
-            .SourceAppUserModelId()
-            .map(|h| clean_app(&h.to_string()))
-            .unwrap_or_default();
 
         let (mut pos, mut dur) = (0i64, 0i64);
         if let Ok(tl) = s.GetTimelineProperties() {
@@ -220,8 +243,52 @@ fn now_playing() -> Option<Track> {
 }
 
 #[cfg(not(windows))]
-fn now_playing() -> Option<Track> {
+fn now_playing(_filter: &str) -> Option<Track> {
     None
+}
+
+/// Alle Player, die Windows gerade als Mediaplayer kennt (für die Auswahl)
+#[cfg(windows)]
+fn list_players() -> Vec<String> {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Mgr;
+    let mut out: Vec<String> = Vec::new();
+    let Some(mgr) = Mgr::RequestAsync().ok().and_then(|op| op.get().ok()) else { return out };
+    if let Ok(all) = mgr.GetSessions() {
+        for i in 0..all.Size().unwrap_or(0) {
+            if let Ok(s) = all.GetAt(i) {
+                let app = s
+                    .SourceAppUserModelId()
+                    .map(|h| clean_app(&h.to_string()))
+                    .unwrap_or_default();
+                if !app.is_empty() && !out.iter().any(|a| a.eq_ignore_ascii_case(&app)) {
+                    out.push(app);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn list_players() -> Vec<String> {
+    Vec::new()
+}
+
+/// Player-Liste im Hintergrund holen (WinRT braucht einen eigenen Thread)
+fn refresh_players(target: Arc<Mutex<Vec<String>>>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+            );
+        }
+        let list = list_players();
+        if let Ok(mut t) = target.lock() {
+            *t = list;
+        }
+        ctx.request_repaint();
+    });
 }
 
 /// Sucht das Album-Cover über die öffentliche iTunes-Suche (kein Account nötig)
@@ -279,8 +346,10 @@ struct MusicView {
 }
 
 impl MusicView {
-    fn new(p: &Preset, t: &Track, covers: &mut HashMap<String, Option<String>>) -> Self {
-        let own_image = Some(p.large_image.trim().to_string()).filter(|s| !s.is_empty());
+    fn new(p: &Preset, t: &Track, covers: &mut HashMap<String, Option<String>>, fallback: &str) -> Self {
+        let own_image = Some(p.large_image.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(fallback.to_string()));
         let image = if p.music_no_cover {
             own_image
         } else {
@@ -414,7 +483,7 @@ fn add_buttons<'a>(mut act: activity::Activity<'a>, p: &'a Preset) -> activity::
     act
 }
 
-fn build_activity(p: &Preset, started: i64) -> activity::Activity<'_> {
+fn build_activity<'a>(p: &'a Preset, started: i64, fallback: &'a str) -> activity::Activity<'a> {
     let mut act = activity::Activity::new();
     if ok_len(&p.details) {
         act = act.details(clip(&p.details, MAX_TEXT));
@@ -425,8 +494,10 @@ fn build_activity(p: &Preset, started: i64) -> activity::Activity<'_> {
 
     let mut assets = activity::Assets::new();
     let mut has_assets = false;
-    if !p.large_image.trim().is_empty() {
-        assets = assets.large_image(clip(&p.large_image, MAX_IMAGE));
+    {
+        // Kein eigenes Bild -> Presence-Logo, damit die Credits beim Hovern immer erscheinen
+        let img = if p.large_image.trim().is_empty() { fallback } else { clip(&p.large_image, MAX_IMAGE) };
+        assets = assets.large_image(img);
         let h = hover_text(p);
         if !h.is_empty() {
             assets = assets.large_text(h);
@@ -528,7 +599,7 @@ fn connect_with_timeout(id: &str, secs: u64) -> Result<DiscordIpcClient, String>
 }
 
 /// Aktuellen Song abfragen, höchstens 3 Sekunden (manche Player hängen sonst)
-fn now_playing_timeout() -> Option<Track> {
+fn now_playing_timeout(filter: String) -> Option<Track> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         #[cfg(windows)]
@@ -537,7 +608,7 @@ fn now_playing_timeout() -> Option<Track> {
                 windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
             );
         }
-        let _ = tx.send(now_playing());
+        let _ = tx.send(now_playing(&filter));
     });
     rx.recv_timeout(Duration::from_secs(3)).ok().flatten()
 }
@@ -607,6 +678,8 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
     let mut client: Option<(String, DiscordIpcClient)> = None;
     let mut desired: Option<(String, Preset, i64)> = None;
     let mut covers: HashMap<String, Option<String>> = HashMap::new();
+    // App-ID -> Icon-URL (einmal pro Application abfragen)
+    let mut app_icons: HashMap<String, String> = HashMap::new();
     let mut last_key = String::new();
     let mut last_sent = Instant::now();
 
@@ -692,8 +765,12 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
             }
         }
 
-        let track = if preset.music_mode { now_playing_timeout() } else { None };
-        let view = track.as_ref().map(|t| MusicView::new(&preset, t, &mut covers));
+        let track = if preset.music_mode { now_playing_timeout(preset.music_player.clone()) } else { None };
+        let fallback = app_icons
+            .entry(id.clone())
+            .or_insert_with(|| fetch_app_icon(&id).unwrap_or_else(|| CREDIT_IMAGE.to_string()))
+            .clone();
+        let view = track.as_ref().map(|t| MusicView::new(&preset, t, &mut covers, &fallback));
         let key = view.as_ref().map(|v| v.key()).unwrap_or_else(|| "base".into());
 
         // Nichts geändert und letzte Aktualisierung frisch -> nicht spammen (Discord-Limit)
@@ -704,7 +781,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
         let (_, c) = client.as_mut().unwrap();
         let res = match &view {
             Some(v) => c.set_activity(build_music_activity(&preset, v)),
-            None => c.set_activity(build_activity(&preset, started)),
+            None => c.set_activity(build_activity(&preset, started, &fallback)),
         };
         match res {
             Ok(_) => {
@@ -1275,6 +1352,100 @@ fn preview_card(ui: &mut egui::Ui, d: &CardData) {
         });
 }
 
+// ───────────────────────────── Updates ─────────────────────────────
+
+const RELEASES_API: &str = "https://api.github.com/repos/mikeywav/presence/releases/latest";
+const RELEASES_PAGE: &str = "https://github.com/mikeywav/presence/releases/latest";
+/// Wie oft im Hintergrund nach Updates gesucht wird
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(Clone)]
+struct UpdateInfo {
+    version: String,
+    msi_url: Option<String>,
+    page: String,
+}
+
+#[derive(Clone, Default, PartialEq)]
+enum UpdState {
+    #[default]
+    Idle,
+    Downloading,
+    Failed(String),
+}
+
+fn parse_ver(s: &str) -> Vec<u32> {
+    s.trim().trim_start_matches('v').split('.').map(|x| x.parse().unwrap_or(0)).collect()
+}
+
+/// Fragt das neueste GitHub-Release ab. Some(..) nur, wenn es neuer ist als diese Version.
+fn check_update() -> Result<Option<UpdateInfo>, String> {
+    let body = ureq::get(RELEASES_API)
+        .set("User-Agent", "presence-app")
+        .set("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(8))
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let tag = v["tag_name"].as_str().ok_or("no release")?;
+    if parse_ver(tag) <= parse_ver(env!("CARGO_PKG_VERSION")) {
+        return Ok(None);
+    }
+    let msi_url = v["assets"].as_array().into_iter().flatten().find_map(|a| {
+        let name = a["name"].as_str()?;
+        if name.ends_with(".msi") && !name.contains("Personal") {
+            a["browser_download_url"].as_str().map(String::from)
+        } else {
+            None
+        }
+    });
+    Ok(Some(UpdateInfo {
+        version: tag.trim_start_matches('v').to_string(),
+        msi_url,
+        page: v["html_url"].as_str().unwrap_or(RELEASES_PAGE).to_string(),
+    }))
+}
+
+/// Lädt den neuen Installer herunter, startet ihn und beendet Presence
+fn install_update(url: String, state: Arc<Mutex<UpdState>>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let set = |st: UpdState| {
+            if let Ok(mut s) = state.lock() {
+                *s = st;
+            }
+            ctx.request_repaint();
+        };
+        set(UpdState::Downloading);
+        let path = std::env::temp_dir().join("Presence-update.msi");
+        let result = (|| -> Result<(), String> {
+            let resp = ureq::get(&url)
+                .set("User-Agent", "presence-app")
+                .timeout(Duration::from_secs(180))
+                .call()
+                .map_err(|e| e.to_string())?;
+            let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+            std::io::copy(&mut resp.into_reader(), &mut file).map_err(|e| e.to_string())?;
+            drop(file);
+            std::process::Command::new("msiexec")
+                .arg("/i")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        match result {
+            // Installer läuft -> Presence beenden, damit die Datei ersetzt werden kann
+            Ok(()) => {
+                std::thread::sleep(Duration::from_millis(800));
+                std::process::exit(0);
+            }
+            Err(e) => set(UpdState::Failed(e)),
+        }
+    });
+}
+
 // ───────────────────────────── UI ─────────────────────────────
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1300,6 +1471,12 @@ struct App {
     toast: Option<(String, f64)>,
     app_info: Arc<Mutex<AppInfo>>,
     info_for: String,
+    /// Erkannte Player für die Auswahl im Musik-Tab
+    players: Arc<Mutex<Vec<String>>>,
+    update: Arc<Mutex<Option<UpdateInfo>>>,
+    upd_state: Arc<Mutex<UpdState>>,
+    /// Meldungen vom manuellen Update-Check (werden als Toast gezeigt)
+    upd_msg: Arc<Mutex<Option<String>>>,
     _tray: Option<TrayIcon>,
 }
 
@@ -1342,12 +1519,36 @@ impl App {
             toast: None,
             app_info: Arc::new(Mutex::new(AppInfo::default())),
             info_for: String::new(),
+            players: {
+                let p = Arc::new(Mutex::new(Vec::new()));
+                refresh_players(p.clone(), ctx.clone());
+                p
+            },
+            update: Arc::new(Mutex::new(None)),
+            upd_state: Arc::new(Mutex::new(UpdState::Idle)),
+            upd_msg: Arc::new(Mutex::new(None)),
             _tray: tray,
         };
 
         // Letzten aktiven Status wiederherstellen (auch beim Autostart)
         if app.cfg.active && !app.cfg.client_id.trim().is_empty() {
             app.send_apply();
+        }
+
+        // Im Hintergrund nach Updates suchen: beim Start und dann alle 6 Stunden
+        {
+            let slot = app.update.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(10));
+                if let Ok(Some(u)) = check_update() {
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(u);
+                    }
+                    ctx.request_repaint();
+                }
+                std::thread::sleep(UPDATE_EVERY);
+            });
         }
         app
     }
@@ -1589,6 +1790,20 @@ impl App {
                 ui.label(egui::RichText::new(format!("by {CREDIT_NAME}")).size(11.0).color(MUTED));
                 ui.hyperlink_to(egui::RichText::new("GitHub").size(11.0), GITHUB_URL);
             });
+            if ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new(tr(l, "⟳ Nach Updates suchen", "⟳ Check for updates"))
+                            .size(12.0)
+                            .color(MUTED),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.check_update_now(ctx);
+            }
             ui.add_space(4.0);
             let before = self.cfg.lang;
             egui::ComboBox::from_id_salt("lang")
@@ -1796,6 +2011,45 @@ impl App {
             });
             ui.add_space(10.0);
             card(ui, |ui| {
+                section_title(ui, "PLAYER");
+                let any = tr(l, "Alle Player", "Any player");
+                let mut list = self.players.lock().map(|p| p.clone()).unwrap_or_default();
+                let cur = self.cur.music_player.trim().to_string();
+                if !cur.is_empty() && !list.iter().any(|a| a.eq_ignore_ascii_case(&cur)) {
+                    list.push(cur.clone()); // gespeicherter Player, gerade nicht offen
+                }
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("player")
+                        .width((ui.available_width() - 44.0).max(120.0))
+                        .selected_text(if cur.is_empty() { format!("🎧  {any}") } else { format!("🎧  {cur}") })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.cur.music_player, String::new(), any);
+                            for p in &list {
+                                ui.selectable_value(&mut self.cur.music_player, p.clone(), p);
+                            }
+                        });
+                    if ui
+                        .button("⟳")
+                        .on_hover_text(tr(l, "Player neu suchen", "Refresh players"))
+                        .clicked()
+                    {
+                        refresh_players(self.players.clone(), ui.ctx().clone());
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(tr(
+                        l,
+                        "Nur der gewählte Player zählt – z.B. Spotify, dann wird YouTube im Browser ignoriert. \
+                         Player nicht in der Liste? Einmal kurz Musik darin starten und ⟳ drücken.",
+                        "Only the selected player counts – e.g. Spotify, so YouTube in the browser is ignored. \
+                         Player missing? Play something in it briefly and press ⟳.",
+                    ))
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            });
+            ui.add_space(10.0);
+            card(ui, |ui| {
                 section_title(ui, tr(l, "OPTIONEN", "OPTIONS"));
                 let mut cover = !self.cur.music_no_cover;
                 if toggle(ui, &mut cover, tr(l, "Album-Cover als Bild", "Album cover as image")).changed() {
@@ -1843,6 +2097,91 @@ impl App {
         });
     }
 
+    fn check_update_now(&self, ctx: &egui::Context) {
+        let (slot, msg, ctx, l) = (self.update.clone(), self.upd_msg.clone(), ctx.clone(), self.cfg.lang);
+        std::thread::spawn(move || {
+            let text = match check_update() {
+                Ok(Some(u)) => {
+                    let t = format!("⬆ {} v{}", tr(l, "Update verfügbar:", "Update available:"), u.version);
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(u);
+                    }
+                    t
+                }
+                Ok(None) => format!("✔ {} (v{})", tr(l, "Du hast die neueste Version", "You're up to date"), env!("CARGO_PKG_VERSION")),
+                Err(_) => tr(l, "Update-Check fehlgeschlagen (offline?)", "Update check failed (offline?)").to_string(),
+            };
+            if let Ok(mut m) = msg.lock() {
+                *m = Some(text);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Hinweis oben, wenn eine neue Version auf GitHub liegt
+    fn update_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let l = self.cfg.lang;
+        let Some(u) = self.update.lock().ok().and_then(|u| u.clone()) else { return };
+        let state = self.upd_state.lock().map(|s| s.clone()).unwrap_or_default();
+        let t = ctx.animate_bool_with_time(egui::Id::new("upd_banner"), true, 0.35);
+        ui.set_opacity(t);
+        egui::Frame::none()
+            .fill(mix(CARD, ACCENT, 0.10))
+            .rounding(12.0)
+            .stroke(egui::Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)))
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "⬆  {} v{}  ({} v{})",
+                            tr(l, "Neue Version verfügbar:", "New version available:"),
+                            u.version,
+                            tr(l, "du hast", "you have"),
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        match (&state, &u.msi_url) {
+                            (UpdState::Downloading, _) => {
+                                ui.label(tr(l, "Wird heruntergeladen …", "Downloading …"));
+                                ui.spinner();
+                            }
+                            (_, Some(url)) => {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(tr(l, "Jetzt updaten", "Update now")).strong().color(BG),
+                                        )
+                                        .fill(ACCENT)
+                                        .rounding(8.0),
+                                    )
+                                    .clicked()
+                                {
+                                    install_update(url.clone(), self.upd_state.clone(), ctx.clone());
+                                }
+                                ui.hyperlink_to(tr(l, "Was ist neu?", "What's new?"), &u.page);
+                            }
+                            (_, None) => {
+                                ui.hyperlink_to(tr(l, "Zum Download", "Download"), &u.page);
+                            }
+                        }
+                    });
+                });
+                if let UpdState::Failed(e) = &state {
+                    ui.label(
+                        egui::RichText::new(format!("{} {e}", tr(l, "Update fehlgeschlagen:", "Update failed:")))
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(250, 166, 26)),
+                    );
+                }
+            });
+        ui.set_opacity(1.0);
+        ui.add_space(12.0);
+    }
+
     fn draw_toast(&mut self, ctx: &egui::Context) {
         let Some((msg, t0)) = self.toast.clone() else { return };
         let age = ctx.input(|i| i.time) - t0;
@@ -1888,6 +2227,9 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let l = self.cfg.lang;
         let time = ctx.input(|i| i.time);
+        if let Some(m) = self.upd_msg.lock().ok().and_then(|mut m| m.take()) {
+            self.toast(ctx, &m);
+        }
 
         if self._tray.is_some() {
             // X-Button -> nur verstecken, Programm läuft im Tray weiter
@@ -1957,6 +2299,8 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 // Sanftes Einblenden beim Start
                 let fade = (time / 0.45).min(1.0) as f32;
+                ui.set_opacity(fade);
+                self.update_banner(ui, ctx);
                 ui.set_opacity(fade);
 
                 ui.columns(2, |cols| {
